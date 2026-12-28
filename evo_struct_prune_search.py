@@ -1,4 +1,5 @@
 import argparse
+import json
 import random
 import copy
 import os
@@ -20,6 +21,7 @@ except ModuleNotFoundError:
 
 from src.data_utils import get_data
 from src.common_utils import fix_seed
+from src.device_utils import empty_cache, get_device, resolve_attn_implementation, set_device
 from src.metrics import compute_perplexity, compute_kl_div, compute_sparse_kl_div
 from src.model_utils import layer_order_fn, group_layers
 
@@ -47,16 +49,17 @@ def compute_fitness(model, data, fitness_fn,
                     finetune_data_list: Optional[torch.Tensor] = None,
                     batch_size: int = 1,
                     finetune_lr: float = 1e-5,) -> float:
-    if finetune_data_list is not None:
+    if finetune_data_list is not None and len(finetune_data_list) > 0:
         # Fine-tune the model on the provided small subset
         model.train()
+        model_device = next(model.parameters()).device
         optimizer = torch.optim.AdamW(model.parameters(), lr=finetune_lr)
         num_samples = len(finetune_data_list)
         for i in trange(0, num_samples, batch_size, desc="Finetune the Candidate", leave=False):
             j = min(i + batch_size, num_samples)
             finetune_data = torch.cat(finetune_data_list[i:j])
             optimizer.zero_grad(set_to_none=True)
-            finetune_data = finetune_data.to(model.device)
+            finetune_data = finetune_data.to(model_device)
             outputs = model(finetune_data, labels=finetune_data)
             loss = outputs.loss
             loss.backward()
@@ -85,7 +88,8 @@ def selection(
     num_tokens: int,
     fitness_fn: str = "ppl",
     target_logits: Optional[Union[List[torch.Tensor], Tuple[torch.Tensor]]] = None,
-    finetune_data_list: Optional[torch.Tensor] = None 
+    finetune_data_list: Optional[torch.Tensor] = None,
+    low_mem_eval: bool = False,
 ):
     calibration_minibatch = []
     minibatch_ids = []
@@ -119,28 +123,68 @@ def selection(
 
     fitnesses = []
     fitnesses_before = []
-    for candidate in candidates:
-        model_copy = None
-        model_copy = copy.deepcopy(model)
-        # model_copy = model
-        load_layers(model_copy, grouped_layer_names, candidate, sparse_weights_path)
-        # shrink(model_copy, is_transformers=True)
-        # if finetune_data_list is not None:
-        #     fitness_before = compute_fitness(model_copy, calibration_minibatch, fitness_fn, target_logits_minibatch,
-        #                             finetune_data_list=None)
-        #     fitnesses_before.append(fitness_before)
-        #     print("before fintune fitness is: ", fitness_before)
-        fitness = compute_fitness(model_copy, calibration_minibatch, fitness_fn, target_logits_minibatch,
-                                    finetune_data_list=finetune_data_list)
-        if finetune_data_list is not None:
+    has_finetune = finetune_data_list is not None and len(finetune_data_list) > 0
+
+    if not has_finetune:
+        # Zero-finetune stage: swap weights directly on `model` without duplicating model in HBM/VRAM
+        for candidate in candidates:
+            load_layers(model, grouped_layer_names, candidate, sparse_weights_path)
+            fitness = compute_fitness(
+                model,
+                calibration_minibatch,
+                fitness_fn,
+                target_logits_minibatch,
+                finetune_data_list=None,
+            )
+            fitnesses.append(fitness)
+        empty_cache()
+    elif low_mem_eval:
+        # Low-memory training-aware evaluation: snapshot non-database weights on CPU RAM instead of NPU/GPU deepcopy
+        pruned_weight_names = {f"{ln}.weight" for grp in grouped_layer_names for ln in grp}
+        cpu_backup = {
+            name: param.detach().cpu().clone()
+            for name, param in model.named_parameters()
+            if name not in pruned_weight_names
+        }
+        for candidate in candidates:
+            # Force full reload of database layers since previous candidate finetuned them in-place
+            model.state = [[None] * len(grp) for grp in grouped_layer_names]
+            load_layers(model, grouped_layer_names, candidate, sparse_weights_path)
+            fitness = compute_fitness(
+                model,
+                calibration_minibatch,
+                fitness_fn,
+                target_logits_minibatch,
+                finetune_data_list=finetune_data_list,
+            )
             print("after fintune fitness is: ", fitness)
-        fitnesses.append(fitness)
-        
-        for param in model_copy.parameters():
-            if param.grad is not None:
-                param.grad = None  # Clear gradients
-        del model_copy
-        torch.cuda.empty_cache()
+            fitnesses.append(fitness)
+            for name, param in model.named_parameters():
+                if param.grad is not None:
+                    param.grad = None
+                if name in cpu_backup:
+                    param.data.copy_(cpu_backup[name].to(param.device, dtype=param.dtype))
+            empty_cache()
+        model.state = [[None] * len(grp) for grp in grouped_layer_names]
+        del cpu_backup
+    else:
+        for candidate in candidates:
+            model_copy = copy.deepcopy(model)
+            load_layers(model_copy, grouped_layer_names, candidate, sparse_weights_path)
+            fitness = compute_fitness(
+                model_copy,
+                calibration_minibatch,
+                fitness_fn,
+                target_logits_minibatch,
+                finetune_data_list=finetune_data_list,
+            )
+            print("after fintune fitness is: ", fitness)
+            fitnesses.append(fitness)
+            for param in model_copy.parameters():
+                if param.grad is not None:
+                    param.grad = None
+            del model_copy
+            empty_cache()
 
     # Keep only best
     best_ids = np.argsort(fitnesses)[:num_survive]
@@ -288,12 +332,31 @@ def parse_args():
         help="Attention implementation: eager, sdpa, or flash_attention_2",
     )
     parser.add_argument("--use_fast_tokenizer", action="store_true", help="Whether to use fast tokenizer.")
+    parser.add_argument("--device", type=str, default="auto", help="Target device (auto, npu:0, cuda:0, cpu).")
+    parser.add_argument(
+        "--device_map",
+        type=str,
+        default=None,
+        help="Optional HuggingFace device_map (e.g. 'auto' for multi-GPU/NPU model sharding).",
+    )
+    parser.add_argument(
+        "--low_mem_eval",
+        action="store_true",
+        help="Evaluate candidates in-place using CPU parameter backup instead of duplicating model on NPU/GPU.",
+    )
+    parser.add_argument(
+        "--output_dir",
+        type=str,
+        default="./",
+        help="Directory to write searched architecture configs and summary.",
+    )
     args = parser.parse_args()
     return args
 
 
 def main():
     args = parse_args()
+    os.makedirs(args.output_dir, exist_ok=True)
     # Sanity checks
     assert len(args.survivors_per_selection) == len(args.tokens_per_selection), "Must have same number of stages"
     assert args.survivors_per_selection[-1] == 1, "Last stage should have only one survivor"
@@ -307,22 +370,33 @@ def main():
         assert has_wandb, "`wandb` not installed, try pip install `wandb`"
         wandb.init(config=args)
     # init device
-    device = f"cuda"
+    device = get_device(0, args.device)
+    set_device(device)
+    print(f"[evo_search] using device={device}, device_map={args.device_map}, low_mem_eval={args.low_mem_eval}")
+    args.attn_implementation = resolve_attn_implementation(args.attn_implementation)
     if args.dtype != "auto":
         args.dtype = getattr(torch, args.dtype)
     # Load model
-    model = AutoModelForCausalLM.from_pretrained(
-        args.model_name_or_path,
-        device_map="auto",
+    load_kwargs = dict(
+        trust_remote_code=True,
         low_cpu_mem_usage=True,
         torch_dtype=args.dtype,
         attn_implementation=args.attn_implementation,
     )
+    if args.device_map:
+        load_kwargs["device_map"] = args.device_map
+    model = AutoModelForCausalLM.from_pretrained(args.model_name_or_path, **load_kwargs)
+    if not args.device_map:
+        model = model.to(device)
     model.config.use_cache = False  # do not use cache
-    # Tokenizer
-    tokenizer = AutoTokenizer.from_pretrained(
-        args.tokenizer_name or args.model_name_or_path, use_fast=args.use_fast_tokenizer
-    )
+    # Tokenizer (try requested mode first, fallback automatically)
+    tok_path = args.tokenizer_name or args.model_name_or_path
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(tok_path, use_fast=args.use_fast_tokenizer, trust_remote_code=True)
+    except Exception:
+        tokenizer = AutoTokenizer.from_pretrained(
+            tok_path, use_fast=not args.use_fast_tokenizer, trust_remote_code=True
+        )
     # Load calibration data
     args.calibration_sequence_length = args.calibration_sequence_length or min(
         model.config.max_position_embeddings, 8192
@@ -481,6 +555,7 @@ def main():
                 fitness_fn=args.fitness_fn,
                 target_logits=target_logits,
                 finetune_data_list=training_minibatch,
+                low_mem_eval=args.low_mem_eval,
             )
         # In the end we have lists with a single element (only 1 survivor in last selection step)
         train_fitness = train_fitnesses[0]
@@ -493,27 +568,62 @@ def main():
             log_dict["train_fitness_before_finetune"] = train_fitness_before_finetune
         # Save configuration
         if (generation + 1) % args.save_freq == 0:
-            model_name = args.model_name_or_path.split("/")[-1]
+            model_name = args.model_name_or_path.rstrip("/").split("/")[-1]
             configuration_name = f"evo-{args.fitness_fn}-configuration-{args.target_level}-{model_name}-{generation}step.txt"
-            with open(os.path.join("./", configuration_name), "w") as f:
+            with open(os.path.join(args.output_dir, configuration_name), "w") as f:
                 for i in range(num_groups):
                     f.write(
                         "\n".join([f"{layer_name}: {level}" for layer_name, level in zip(grouped_layer_names[i], parent[i])])
                     )
                     if i != num_groups - 1:
                         f.write("\n")
+    # Ensure model has the final winning configuration loaded before final evaluation
+    load_layers(model, grouped_layer_names, parent, args.sparse_weights_path)
+    # Always write best_config.txt to output_dir
+    best_cfg_path = os.path.join(args.output_dir, "best_config.txt")
+    with open(best_cfg_path, "w") as f:
+        for i in range(num_groups):
+            f.write("\n".join([f"{layer_name}: {level}" for layer_name, level in zip(grouped_layer_names[i], parent[i])]))
+            if i != num_groups - 1:
+                f.write("\n")
     # Log final configuration
-    print("Final configuration:")
+    print(f"Final configuration saved to {best_cfg_path}:")
     for group in parent:
         print(group)
     # Final evaluation
+    final_eval_metrics = {}
     for eval_dataset_name, eval_dataset in zip(args.eval_datasets, eval_datasets):
         ppl_eval = compute_perplexity(model, eval_dataset)
         print(f"{eval_dataset_name}: {ppl_eval:.2f}")
         log_dict[f"ppl_eval/{eval_dataset_name}"] = ppl_eval
+        final_eval_metrics[eval_dataset_name] = ppl_eval
     ppl_train = compute_perplexity(model, calibration_data)
     print(f"ppl_train: {ppl_train:.2f}")
     log_dict["ppl_train"] = ppl_train
+    summary_path = os.path.join(args.output_dir, "search_summary.json")
+    with open(summary_path, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "model": args.model_name_or_path,
+                "device": device,
+                "generations": args.generations,
+                "offspring": args.offspring,
+                "target_level": args.target_level,
+                "fitness_fn": args.fitness_fn,
+                "final_train_fitness": float(train_fitness),
+                "ppl_train": float(ppl_train),
+                "ppl_eval": final_eval_metrics,
+                "best_config_path": best_cfg_path,
+                "final_levels": {
+                    grouped_layer_names[i][j]: int(parent[i][j])
+                    for i in range(num_groups)
+                    for j in range(len(grouped_layer_names[i]))
+                },
+            },
+            f,
+            indent=2,
+            ensure_ascii=False,
+        )
     if args.log_wandb:
         wandb.log(log_dict)
 

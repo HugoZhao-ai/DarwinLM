@@ -9,9 +9,9 @@ from torch.nn.modules.conv import _ConvNd
 from src import dist_utils
 from src import model_utils
 from src import linalg_utils
+from src.device_utils import configure_backends, empty_cache
 
-torch.backends.cuda.matmul.allow_tf32 = False
-torch.backends.cudnn.allow_tf32 = False
+configure_backends()
 
 
 class FastOBCStruct:
@@ -77,7 +77,7 @@ class FastOBCStruct:
         self.W = self.layer.weight
         self.H = None
         self.num_samples = 0
-        torch.cuda.empty_cache()
+        empty_cache()
 
     @torch.no_grad()
     def pruning_pre_step(self) -> None:
@@ -110,7 +110,7 @@ class FastOBCStruct:
         num_levels = len(rows_removed_attention)
         d_col, device, dtype = self.d_col, self.W_device, self.W_dtype
         if dist_utils.is_main():
-            torch.cuda.empty_cache()
+            empty_cache()
             # prepare empty list for sparse weights
             sparse_weights = []
             # prepare weight and Cholesky of H^{-1}
@@ -167,10 +167,7 @@ class FastOBCStruct:
                 for dropped in range(count + 1):
                     blocks = Hinv.reshape(count, size, count, size)
                     blocks = blocks[rangecount, :, rangecount, :]
-                    try:
-                        invblocks = torch.cholesky_inverse(torch.linalg.cholesky(blocks))
-                    except:
-                        invblocks = torch.linalg.pinv(blocks, hermitian=True)
+                    invblocks = linalg_utils.inv_sym(blocks)
                     W1 = W.reshape((self.d_row, count, size)).transpose(0, 1)
                     lambd = torch.bmm(W1, invblocks)
                     scores = torch.sum(lambd * W1, (1, 2))

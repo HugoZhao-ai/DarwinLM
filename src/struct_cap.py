@@ -13,10 +13,10 @@ from torch.nn.modules.conv import _ConvNd
 
 from src import dist_utils, model_utils, linalg_utils
 from src.common_utils import to
+from src.device_utils import configure_backends, empty_cache, get_device
 
 
-torch.backends.cuda.matmul.allow_tf32 = False
-torch.backends.cudnn.allow_tf32 = False
+configure_backends()
 
 
 class StructCAPLayerWrapper:
@@ -83,7 +83,7 @@ class StructCAPLayerWrapper:
         # init hessian
         if dist_utils.is_main() and self.F_inv is None:
             self.F_inv = (
-                (1.0 / self.damp * torch.eye(n=self.block_size, device=f"cuda:{rank}"))
+                (1.0 / self.damp * torch.eye(n=self.block_size, device=get_device(rank)))
                 .unsqueeze(0)
                 .repeat(self.num_blocks, 1, 1)
             )
@@ -114,7 +114,7 @@ class StructCAPLayerWrapper:
     def reset(self) -> None:
         self.W = self.layer.weight
         self.F_inv = None
-        torch.cuda.empty_cache()
+        empty_cache()
 
     @torch.no_grad()
     def pruning_pre_step(self) -> None:
@@ -125,7 +125,7 @@ class StructCAPLayerWrapper:
         # init Hessian on other workers
         rank = dist_utils.get_rank()
         if not dist_utils.is_main():
-            self.F_inv = torch.empty(self.num_blocks, self.block_size, self.block_size, device=f"cuda:{rank}")
+            self.F_inv = torch.empty(self.num_blocks, self.block_size, self.block_size, device=get_device(rank))
         # synchronize F_inv across devices
         if dist_utils.is_dist_available_and_initialized():
             dist.broadcast(self.F_inv, src=0)
@@ -484,6 +484,6 @@ class SparseStructCAP:
         layer_wrapper.reset()
         del layer_wrapper
         del sparse_weights
-        torch.cuda.empty_cache()
+        empty_cache()
         if dist_utils.is_dist_available_and_initialized():
             dist.barrier()

@@ -11,6 +11,13 @@ import datetime
 
 from src import dist_utils
 from src.data_utils import get_data
+from src.device_utils import (
+    get_device,
+    get_dist_backend,
+    resolve_attn_implementation,
+    set_device,
+    should_init_dist,
+)
 from src.struct_pruner import ZipLMPruner
 from src.struct_cap import SparseStructCAP
 from src.common_utils import read_yaml_config
@@ -155,7 +162,7 @@ def parse_args():
         "--find_block_size", default=False, action="store_true", help="Whether to search for block size."
     )
     parser.add_argument("--module_regex", type=str)
-
+    parser.add_argument("--device", type=str, default="auto", help="Target device (auto, npu:0, cuda:0, cpu).")
 
     args = parser.parse_args()
     return args
@@ -163,13 +170,20 @@ def parse_args():
 
 def main():
     args = parse_args()
-    # Distributed init
-    if dist.is_available():
-        dist.init_process_group(backend="nccl", init_method="env://", timeout=datetime.timedelta(hours=2.0))
+    # Distributed init (only when launched via torchrun with WORLD_SIZE > 1)
+    if dist.is_available() and should_init_dist():
+        dist.init_process_group(
+            backend=get_dist_backend(),
+            init_method="env://",
+            timeout=datetime.timedelta(hours=2.0),
+        )
     world_size = dist_utils.get_world_size()
     rank = dist_utils.get_rank()
     # init device
-    device = f"cuda:{rank}"
+    device = get_device(rank, args.device)
+    set_device(device)
+    print(f"[struct_prune] rank={rank}/{world_size} using device={device}")
+    args.attn_implementation = resolve_attn_implementation(args.attn_implementation)
     if args.dtype != "auto":
         args.dtype = getattr(torch, args.dtype)
     # Model
@@ -184,8 +198,12 @@ def main():
 
     if not args.cpu_offload_modules:
         model = model.to(device)
-    # Tokenizer
-    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_name or args.model_name_or_path, use_fast=False)
+    # Tokenizer (try fast first for Llama-3/Qwen, fallback to slow)
+    tok_path = args.tokenizer_name or args.model_name_or_path
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(tok_path, use_fast=True, trust_remote_code=True)
+    except Exception:
+        tokenizer = AutoTokenizer.from_pretrained(tok_path, use_fast=False, trust_remote_code=True)
     # Load calibration data
     args.calibration_sequence_length = args.calibration_sequence_length or min(
         model.config.max_position_embeddings, 8192
@@ -202,7 +220,8 @@ def main():
         calibration_data = [([], {"input_ids": input_ids}, input_ids) for input_ids in calibration_data]
     else:
         calibration_data = [([], {"input_ids": input_ids}) for input_ids in calibration_data]
-    dist.barrier()
+    if dist_utils.is_dist_available_and_initialized():
+        dist.barrier()
     # Pruner
     if not args.use_cap:
         pruner = ZipLMPruner(
@@ -257,7 +276,8 @@ def main():
             {"cols_removed_attn": args.cols_removed_attn, "cols_removed_mlp": args.cols_removed_mlp},
             os.path.join(args.save_dir, "metadata.pth"),
         )
-    dist.barrier()
+    if dist_utils.is_dist_available_and_initialized():
+        dist.barrier()
     t1 = time.perf_counter()
 
     

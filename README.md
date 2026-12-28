@@ -1,5 +1,7 @@
 # 🚀 DarwinLM: Evolutionary Structured Pruning for Language Models
 
+> 🇨🇳 **昇腾 NPU / GPU 一键下载与一键启动指南请见：[README_CN.md](README_CN.md)**（支持 `bash scripts/setup_env.sh`、`bash scripts/download_data.sh`、`bash scripts/run_oneclick.sh smoke|quick-llm|full`）。
+
 🌟 [ArXiv Preprint](https://arxiv.org/pdf/2502.07780)
 
 This repository contains the implementation of evolutionary structured pruning for language models, as introduced in our paper. DarwinLM builds upon an evolutionary search process, generating multiple offspring models in each generation through mutation, and selecting the fittest for survival.

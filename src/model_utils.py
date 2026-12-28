@@ -14,8 +14,14 @@ from transformers.models.opt.modeling_opt import OPTDecoderLayer
 from transformers.models.gemma2.modeling_gemma2 import Gemma2DecoderLayer
 from transformers.models.phi3.modeling_phi3 import Phi3DecoderLayer
 from transformers.models.mistral.modeling_mistral import MistralDecoderLayer
+try:
+    from transformers.models.qwen2.modeling_qwen2 import Qwen2DecoderLayer
+except ImportError:
+    Qwen2DecoderLayer = None
 
 from src.common_utils import to
+
+_STANDARD_DECODER_TYPES = ("llama", "gemma", "gemma2", "phi3", "mistral", "qwen2", "qwen3")
 
 
 ### Layer and activation getters
@@ -42,17 +48,20 @@ class Catcher(nn.Module):
 
 
 def get_layers(model: AutoModelForCausalLM):
-    if model.config.model_type in ("llama", "gemma", "gemma2", "phi3", "mistral"):
+    if model.config.model_type in _STANDARD_DECODER_TYPES or (
+        hasattr(model, "model") and hasattr(model.model, "layers")
+    ):
         return model.model.layers
     if model.config.model_type == "opt":
         return model.model.decoder.layers
-    else:
-        raise ValueError(f"{model.config.model_type} is not supported.")
+    raise ValueError(f"{model.config.model_type} is not supported.")
 
 
 def get_lm_head(model: AutoModelForCausalLM):
     lm_head = nn.ModuleList()
-    if model.config.model_type in ("llama", "gemma", "gemma2", "phi3", "mistral"):
+    if model.config.model_type in _STANDARD_DECODER_TYPES or (
+        hasattr(model, "model") and hasattr(model.model, "norm")
+    ):
         if model.model.norm is not None:
             lm_head.append(model.model.norm)
         lm_head.append(model.lm_head)
@@ -78,27 +87,30 @@ def get_transformer_block_class(model: AutoModelForCausalLM):
         return Phi3DecoderLayer
     if model.config.model_type == "mistral":
         return MistralDecoderLayer
-    else:
-        raise ValueError(f"{model.config.model_type} is not supported.")
+    if model.config.model_type == "qwen2" and Qwen2DecoderLayer is not None:
+        return Qwen2DecoderLayer
+    layers = get_layers(model)
+    if len(layers) > 0:
+        return type(layers[0])
+    raise ValueError(f"{model.config.model_type} is not supported.")
 
 
 def get_mlp_layer_name(model: AutoModelForCausalLM):
-    if model.config.model_type in ("llama", "mistral"):
+    if model.config.model_type in ("llama", "mistral", "qwen2", "qwen3"):
         return "mlp"
-    else:
-        raise ValueError(f"{model.config.model_type} is not supported.")
+    raise ValueError(f"{model.config.model_type} is not supported.")
 
 
 def get_attn_layer_name(model: AutoModelForCausalLM):
-    if model.config.model_type in ("llama", "mistral"):
+    if model.config.model_type in ("llama", "mistral", "qwen2", "qwen3"):
         return "self_attn"
-    
-    else:
-        raise ValueError(f"{model.config.model_type} is not supported.")
+    raise ValueError(f"{model.config.model_type} is not supported.")
 
 
 def get_lm_logits(hidden_states: torch.Tensor, model: nn.Module):
-    if model.config.model_type in ("llama", "gemma", "gemma2", "phi3", "mistral"):
+    if model.config.model_type in _STANDARD_DECODER_TYPES or (
+        hasattr(model, "model") and hasattr(model.model, "norm")
+    ):
         if model.model.norm is not None:
             hidden_states = model.model.norm(hidden_states)
         lm_logits = model.lm_head(hidden_states)
@@ -121,10 +133,9 @@ def get_shifted_lm_logits(hidden_states: torch.Tensor, model: nn.Module, flatten
 
 
 def get_hidden_size(model: AutoModelForCausalLM):
-    if model.config.model_type in ("llama", "gemma", "gemma2", "phi3", "opt", "mistral"):
+    if hasattr(model.config, "hidden_size"):
         return model.config.hidden_size
-    else:
-        raise ValueError(f"{model.config.model_type} is not supported.")
+    raise ValueError(f"{model.config.model_type} is not supported.")
 
 
 ### Zero/Identity module utilities

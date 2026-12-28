@@ -4,6 +4,7 @@ import torch
 import torch.nn.functional as F
 
 from src.common_utils import to
+from src.device_utils import empty_cache, get_device
 from src.model_utils import Catcher, CatcherExit, get_layers, get_lm_head, get_lm_logits
 
 
@@ -48,7 +49,7 @@ def compute_kl_div(model, data, target_logits, batch_size: int = 1):
     tokens_processed = 0
     # Loop through each batch
     for i in trange(0, num_samples, batch_size, desc="Computing KL Divergence", leave=False):
-        # torch.cuda.empty_cache()
+        # empty_cache()
         j = min(i + batch_size, num_samples)
        
         inputs = torch.cat(data[i:j]).to(device)
@@ -62,7 +63,7 @@ def compute_kl_div(model, data, target_logits, batch_size: int = 1):
         
       
         #Squeeze on GPU 
-        torch.cuda.empty_cache()
+        empty_cache()
         for i in range(0, shift_logits.shape[1], 1024):
             j = min(i + 1024, shift_logits.shape[1])
             shift_logits_batch = shift_logits[:, i:j, :]
@@ -80,7 +81,7 @@ def compute_kl_div(model, data, target_logits, batch_size: int = 1):
             # Update number of processed tokens
             tokens_processed += shift_targets_batch.numel()
             del shift_logits_batch, shift_targets_batch, loss_batch
-            torch.cuda.empty_cache()      
+            empty_cache()      
         
  
     return kl_div_running.item()
@@ -121,8 +122,9 @@ def compute_sparse_kl_div(model, data, target_logits):
 
 @torch.no_grad()
 def compute_perplexity_layer_per_layer(
-    model, data, device: torch.device = "cuda", offload: bool = False, batch_size: int = 1
+    model, data, device: torch.device = None, offload: bool = False, batch_size: int = 1
 ):
+    device = device or get_device()
     num_samples = len(data)
 
     # Get layers
@@ -160,7 +162,7 @@ def compute_perplexity_layer_per_layer(
         # Offload layer
         layers[layer_id] = layer.cpu()
         del layer
-        torch.cuda.empty_cache()
+        empty_cache()
 
     # Compute perplexity
     lm_head = lm_head.to(device)

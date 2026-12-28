@@ -7,11 +7,18 @@ import numpy as np
 import torch
 
 
+from src.device_utils import is_cuda_available, is_npu_available
+
+
 def fix_seed(seed: int):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    torch.backends.cudnn.deterministic = True
+    if is_cuda_available():
+        torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.deterministic = True
+    if is_npu_available():
+        torch.npu.manual_seed_all(seed)
 
 
 def to(data: Any, *args, **kwargs):

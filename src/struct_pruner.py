@@ -7,6 +7,7 @@ import torch.distributed as dist
 from tqdm import tqdm
 
 from src import dist_utils
+from src.device_utils import empty_cache
 from src.fast_obc_struct import FastOBCStruct
 from src.common_utils import to, maybe_first_element
 from src.model_utils import InputCollector, ForwardInterrupt, LINEAR_LAYERS, select_layers
@@ -54,16 +55,24 @@ class ZipLMPruner:
             cols_removed_mlp: list of number of rows removed from mlp layer at each compression step
         """
         assert len(cols_removed_attention) == len(cols_removed_mlp)
-        headsize = self.model.config.hidden_size // self.model.config.num_attention_heads
-        print(headsize)
-        #mlp_step_size = 32 # why?
-        assert all([num_removed % headsize == 0 for num_removed in cols_removed_attention]), "Number of rows removed from attention layer should be multiple of headsize." 
-        #assert all([num_removed % mlp_step_size == 0 for num_removed in cols_removed_mlp]), "Number of rows removed from mlp layer should be multiple of mlp_step_size (32)."
+        headsize = getattr(self.model.config, "head_dim", None) or (
+            self.model.config.hidden_size // self.model.config.num_attention_heads
+        )
+        print(f"head_dim={headsize}")
+        assert all([num_removed % headsize == 0 for num_removed in cols_removed_attention]), "Number of rows removed from attention layer should be multiple of headsize."
 
         device = self.device or next(self.model.parameters()).device
-        # prepare pre blocks modules
+        # prepare pre blocks modules (auto-include rotary_emb if present in modern transformers)
         blocks = self._get_submodule(self.block_modules)
-        pre_blocks = [self._get_submodule(module_name) for module_name in self.pre_block_modules]
+        pre_block_names = list(self.pre_block_modules)
+        if "model.rotary_emb" not in pre_block_names and hasattr(self.model, "model") and hasattr(self.model.model, "rotary_emb"):
+            pre_block_names.append("model.rotary_emb")
+        pre_blocks = []
+        for module_name in pre_block_names:
+            try:
+                pre_blocks.append(self._get_submodule(module_name))
+            except AttributeError:
+                dist_utils.print_on_main(f"[ZipLMPruner] Skipping missing pre_block_module: {module_name}")
         blocks[0] = blocks[0].to(device)
         for module in pre_blocks:
             module.to(device)
@@ -167,7 +176,7 @@ class ZipLMPruner:
 
             del handles
             del hooks
-            torch.cuda.empty_cache()
+            empty_cache()
 
         if hasattr(self.model.config, "use_cache"):
             self.model.config.use_cache = use_cache

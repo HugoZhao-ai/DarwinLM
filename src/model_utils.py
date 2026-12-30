@@ -267,6 +267,24 @@ class InputCollector(nn.Module):
         self.input_args = []
         self.input_kwargs = []
 
+    def __getattr__(self, name):
+        """Forward missing layer attributes to the wrapped module.
+
+        Recent Transformers Qwen2 decoder layers expose attributes such as
+        ``attention_type`` that are read by the parent model during the
+        input-collection forward pass.  The collector replaces one decoder
+        layer temporarily, so proxying these attributes keeps that pass
+        compatible across Transformers versions.
+        """
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            modules = object.__getattribute__(self, "_modules")
+            wrapped = modules.get("module")
+            if wrapped is not None and hasattr(wrapped, name):
+                return getattr(wrapped, name)
+            raise
+
     def forward(self, *input_args, **input_kwargs):
         """
         Assumes that the wrapped module has a single

@@ -44,31 +44,73 @@ def load_layers(
     model.state = copy.deepcopy(new_state)
 
 
+def _adamw_buckets(parameters, lr, max_bytes=256 * 1024**2):
+    """Group whole parameters, keeping a large embedding in its own bucket."""
+    bucket, size = [], 0
+    for param in parameters:
+        if not param.requires_grad:
+            continue
+        nbytes = param.numel() * param.element_size()
+        if bucket and size + nbytes > max_bytes:
+            yield torch.optim.AdamW(bucket, lr=lr, foreach=False)
+            bucket, size = [], 0
+        bucket.append(param)
+        size += nbytes
+    if bucket:
+        yield torch.optim.AdamW(bucket, lr=lr, foreach=False)
+
+
+def _move_moments(optimizer, *, to_cpu):
+    # Non-capturable AdamW keeps its scalar step on CPU. Only move the moments.
+    for param, state in optimizer.state.items():
+        for key in ("exp_avg", "exp_avg_sq"):
+            state[key] = state[key].to("cpu" if to_cpu else param.device)
+
+
+def _step_buckets(optimizers, *, final):
+    # AdamW updates parameters independently. All grads are from one backward.
+    for optimizer in optimizers:
+        _move_moments(optimizer, to_cpu=False)
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        if final:
+            optimizer.state.clear()
+        else:
+            _move_moments(optimizer, to_cpu=True)
+
+
 def compute_fitness(model, data, fitness_fn, 
                     target_logits: Optional[torch.Tensor] = None,
                     finetune_data_list: Optional[torch.Tensor] = None,
                     batch_size: int = 1,
-                    finetune_lr: float = 1e-5,) -> float:
+                    finetune_lr: float = 1e-5,
+                    low_mem_eval: bool = False) -> float:
     if finetune_data_list is not None and len(finetune_data_list) > 0:
         # Fine-tune the model on the provided small subset
         model.train()
         model_device = next(model.parameters()).device
-        # Avoid a model-sized foreach temporary during a full-parameter update.
-        optimizer = torch.optim.AdamW(model.parameters(), lr=finetune_lr, foreach=False)
+        if low_mem_eval:
+            optimizers = list(_adamw_buckets(model.parameters(), finetune_lr))
+        else:
+            optimizer = torch.optim.AdamW(model.parameters(), lr=finetune_lr, foreach=False)
         num_samples = len(finetune_data_list)
         for i in trange(0, num_samples, batch_size, desc="Finetune the Candidate", leave=False):
             j = min(i + batch_size, num_samples)
             finetune_data = torch.cat(finetune_data_list[i:j])
-            optimizer.zero_grad(set_to_none=True)
+            model.zero_grad(set_to_none=True)
             finetune_data = finetune_data.to(model_device)
             outputs = model(finetune_data, labels=finetune_data)
             loss = outputs.loss
             loss.backward()
-            optimizer.step()
             del outputs, loss, finetune_data
-        optimizer = None
-        del optimizer
-    
+            if low_mem_eval:
+                _step_buckets(optimizers, final=(j == num_samples))
+            else:
+                optimizer.step()
+        if not low_mem_eval:
+            optimizer.zero_grad(set_to_none=True)
+            del optimizer
+
     model.eval()
     
     if fitness_fn == "ppl":
@@ -161,7 +203,8 @@ def selection(
             for name, param in model.named_parameters()
             if name not in pruned_weight_names
         }
-        for candidate in candidates:
+        for index, candidate in enumerate(candidates, 1):
+            print(f"[AdamW] candidate {index}/{len(candidates)} (bucketed)", flush=True)
             # Force full reload of database layers since previous candidate finetuned them in-place
             model.state = [[None] * len(grp) for grp in grouped_layer_names]
             load_layers(model, grouped_layer_names, candidate, sparse_weights_path)
@@ -171,6 +214,7 @@ def selection(
                 fitness_fn,
                 target_logits_minibatch,
                 finetune_data_list=finetune_data_list,
+                low_mem_eval=True,
             )
             print("after fintune fitness is: ", fitness)
             fitnesses.append(fitness)

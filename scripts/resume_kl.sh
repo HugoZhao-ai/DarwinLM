@@ -39,7 +39,7 @@ echo '[Step 2/3] KL search (2 stages)'
 "$PY" -u evo_struct_prune_search.py "${common[@]}" \
   --calibration_data wikitext2 --calibration_sequence_length 512 \
   --calibration_tokens 1024 --training_tokens 1024 --eval_datasets wikitext2 \
-  --offspring 2 --generations 1 --eval_every 1 --target_level "${TARGET_LEVEL:-3}" \
+  --offspring "${OFFSPRING:-2}" --generations "${GENERATIONS:-1}" --save_freq 1 --eval_every 1 --target_level "${TARGET_LEVEL:-3}" \
   --survivors_per_selection 2 1 --tokens_per_selection 512 1024 \
   --training_tokens_per_selection 0 512 --fitness_fn kl --low_mem_eval \
   --output_dir "$OUT/search"

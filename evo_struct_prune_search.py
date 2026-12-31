@@ -53,7 +53,8 @@ def compute_fitness(model, data, fitness_fn,
         # Fine-tune the model on the provided small subset
         model.train()
         model_device = next(model.parameters()).device
-        optimizer = torch.optim.AdamW(model.parameters(), lr=finetune_lr)
+        # Avoid a model-sized foreach temporary during a full-parameter update.
+        optimizer = torch.optim.AdamW(model.parameters(), lr=finetune_lr, foreach=False)
         num_samples = len(finetune_data_list)
         for i in trange(0, num_samples, batch_size, desc="Finetune the Candidate", leave=False):
             j = min(i + batch_size, num_samples)
@@ -76,6 +77,20 @@ def compute_fitness(model, data, fitness_fn,
         return compute_kl_div(model, data, target_logits)
     elif fitness_fn == "sparse_kl":
         return compute_sparse_kl_div(model, data, target_logits)
+
+
+def check_token_pools(calibration_data, training_data, eval_budgets, train_budgets):
+    # The loader may round budgets down to whole sequences.
+    for name, pool, budgets in (("calibration", calibration_data, eval_budgets),
+                                ("training", training_data, train_budgets)):
+        available = sum(sample.shape[1] for sample in pool)
+        for stage, requested in enumerate(budgets, 1):
+            if requested > available:
+                raise ValueError(
+                    f"Selection stage {stage} needs {requested} {name} tokens, but only "
+                    f"{available} are available without replacement. Increase --{name}_tokens "
+                    "or reduce the corresponding per-selection budget."
+                )
 
 
 def selection(
@@ -358,7 +373,11 @@ def main():
     args = parse_args()
     os.makedirs(args.output_dir, exist_ok=True)
     # Sanity checks
-    assert len(args.survivors_per_selection) == len(args.tokens_per_selection), "Must have same number of stages"
+    if not (len(args.survivors_per_selection) == len(args.tokens_per_selection)
+            == len(args.training_tokens_per_selection)):
+        raise ValueError("All three selection lists must have the same length")
+    if min(args.tokens_per_selection) <= 0 or min(args.training_tokens_per_selection) < 0:
+        raise ValueError("Calibration budgets must be positive and training budgets nonnegative")
     assert args.survivors_per_selection[-1] == 1, "Last stage should have only one survivor"
     if int(args.target_level) != args.target_level:
         assert args.initially_generated is not None, "Need initially_generated for non-integer initial level"
@@ -408,6 +427,8 @@ def main():
         args.calibration_data,
         args.training_tokens, args.calibration_sequence_length, tokenizer, train=True, seed=123
     )
+    check_token_pools(calibration_data, training_data, args.tokens_per_selection,
+                      args.training_tokens_per_selection)
     # Load eval datasets
     args.eval_sequence_length = args.eval_sequence_length or min(model.config.max_position_embeddings, 8192)
     eval_datasets = []
@@ -533,6 +554,8 @@ def main():
                 if parent not in offspring_list:  # Elitist EA
                     offspring_list.append(parent)
 
+            print(f"[selection {i+1}/{len(args.tokens_per_selection)}] candidates={len(offspring_list)} "
+                  f"keep={num_survive} calibration={num_tokens} training={num_train_tokens}", flush=True)
             training_token_used = 0
             minibatch_ids = []
             training_minibatch = []

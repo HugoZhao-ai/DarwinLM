@@ -29,6 +29,37 @@ mkdir -p "${OUT_ROOT}"
 echo "[MMLU parallel] model=${MODEL_PATH} cards=${CARDS} tasks=${#TASKS[@]} shots=${NUM_FEWSHOT} batch=${BATCH_SIZE}"
 echo "[MMLU parallel] output=${OUT_ROOT}"
 
+# The msmm harness clears the loading device map for an explicit CPU map
+# with parallelize=False, and then moves the whole model to --device.
+model_args="pretrained=$MODEL_PATH,dtype=bfloat16,trust_remote_code=True"
+if [[ "${MMLU_CPU_FIRST:-0}" == 1 ]]; then
+    model_args+=",parallelize=False,device_map=cpu"
+    echo "[load] CPU first, then npu:0 per worker"
+fi
+run_task() {
+    local task_csv=$1 shard_dir=$2
+    shift 2
+    "${PYTHON_BIN}" "${HARNESS_ROOT}/scripts/run_harness.py" \
+        --model hf \
+        --model_args "$model_args" \
+        --device npu:0 \
+        --apply_chat_template \
+        --tasks "${task_csv}" \
+        --include_path "${TASK_ROOT}" \
+        --num_fewshot "${NUM_FEWSHOT}" \
+        --batch_size "${BATCH_SIZE}" \
+        --output_path "${shard_dir}" \
+        --log_samples "$@"
+}
+
+if [[ "${MMLU_PROBE:-0}" == 1 ]]; then
+    export ASCEND_RT_VISIBLE_DEVICES="${CARD_LIST[0]}"
+    echo "[probe] physical chip $ASCEND_RT_VISIBLE_DEVICES, 2 questions only"
+    run_task mmlu_local_abstract_algebra "$OUT_ROOT" --limit 2
+    echo '[probe] PASS'
+    exit 0
+fi
+
 pids=()
 for worker_idx in "${!CARD_LIST[@]}"; do
     card="${CARD_LIST[$worker_idx]}"
@@ -43,17 +74,7 @@ for worker_idx in "${!CARD_LIST[@]}"; do
     (
         export ASCEND_RT_VISIBLE_DEVICES="${card}"
         echo "[worker ${worker_idx}] card=${card} tasks=${task_csv}"
-        "${PYTHON_BIN}" "${HARNESS_ROOT}/scripts/run_harness.py" \
-            --model hf \
-            --model_args "pretrained=${MODEL_PATH},dtype=bfloat16,trust_remote_code=True" \
-            --device npu:0 \
-            --apply_chat_template \
-            --tasks "${task_csv}" \
-            --include_path "${TASK_ROOT}" \
-            --num_fewshot "${NUM_FEWSHOT}" \
-            --batch_size "${BATCH_SIZE}" \
-            --output_path "${shard_dir}" \
-            --log_samples
+        run_task "$task_csv" "$shard_dir"
         echo "[worker ${worker_idx}] done"
     ) >"${log_file}" 2>&1 &
     pids+=("$!")

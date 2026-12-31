@@ -146,13 +146,22 @@ def report(args):
     base = Path(export['base_model']).resolve()
     if export['shrink_mlp'] or Path(meta['model']).resolve() != base:
         raise ValueError('Expected a matching, unshrunk HF export')
-    out = run/'report'
+    out = run/('report_cpu_first' if args.cpu_first else 'report')
     out.mkdir(exist_ok=True)
     cards = args.cards
     if len(set(cards.split(','))) != len(cards.split(',')) or not all(c.isdigit() for c in cards.split(',')):
         raise ValueError('Provide distinct numeric cards')
     os.environ.update(ASCEND_RT_VISIBLE_DEVICES=cards.split(',')[0], HF_HUB_OFFLINE='1',
                       TRANSFORMERS_OFFLINE='1', TOKENIZERS_PARALLELISM='false')
+    os.environ['MMLU_CPU_FIRST'] = '1' if args.cpu_first else '0'
+    os.environ.pop('MMLU_PROBE', None)
+    if args.probe_only:
+        probe = Path(tempfile.mkdtemp(prefix='probe-', dir=out))
+        env = dict(os.environ, PYTHON_BIN=sys.executable, MODEL_PATH=str(final),
+                   CARDS=cards.split(',')[0], MMLU_PROBE='1', OUT_ROOT=str(probe),
+                   NUM_FEWSHOT='5', BATCH_SIZE='1')
+        subprocess.run(['bash', 'scripts/run_mmlu_parallel.sh'], cwd=ROOT, env=env, check=True)
+        return
     gen = meta['generations']
     cfg = levels(search/'best_config.txt')
     if cfg != meta['final_levels'] or not cfg:
@@ -304,6 +313,8 @@ if __name__ == '__main__':
     parser.add_argument('run',type=Path)
     parser.add_argument('--db',type=Path,default=ROOT/'outputs/qwen25_7b_kl_test_v3/db')
     parser.add_argument('--cards',default='0,1,2,3,4,5,6,7')
+    parser.add_argument('--cpu-first', action='store_true', help='Stage HF weights on CPU before device placement, use report_cpu_first/')
+    parser.add_argument('--probe-only', action='store_true', help='Only run two test questions on the first card')
     parser.add_argument('--baseline',type=Path)
     parser.add_argument('--test-file',type=Path,default=ROOT/'data/wikitext2_test.jsonl')
     report(parser.parse_args())
